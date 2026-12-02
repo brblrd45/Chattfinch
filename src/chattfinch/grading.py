@@ -26,7 +26,7 @@ from chattfinch.evaluation import Question
 RUNS_DIR = config.DATA_DIR / "eval_runs"
 SCORES = ("faithful", "complete", "cited")
 SCORE_VALUES = ("0", "1", "2", "n/a")
-CHECKS = ("behavior_ok", "route_ok", "citations_valid", "right_bird")
+CHECKS = ("behavior_ok", "route_ok", "citations_valid", "has_citation", "right_bird")
 COLUMNS = ("id", "split", "route", "tags", "expected", "observed", *CHECKS, *SCORES, "notes")
 
 ANSWER, DECLINE, ASK = "answer", "decline", "ask"
@@ -83,12 +83,22 @@ class Record:
     citations_valid: bool
     right_bird: bool | None  # None where it doesn't apply
     error: str | None = None
+    has_citation: bool | None = None  # None where it doesn't apply
 
     @property
     def needs_human_scores(self) -> bool:
         """Descriptive questions the bot rightly answered. Declines, wrong behavior
         and routed answers (written from data) have nothing to grade."""
         return self.behavior_ok and self.expected == ANSWER and self.route == router.DESCRIPTIVE
+
+
+def has_citation_check(expected: str, observed: str, route: str, cited: list[int]) -> bool | None:
+    """An answered descriptive question must cite at least one source. Applies only
+    there: declines cite nothing, and a status answer for a species without an IUCN
+    assessment rightly has nothing to cite."""
+    if expected != ANSWER or observed != ANSWER or route != router.DESCRIPTIVE:
+        return None
+    return bool(cited)
 
 
 def make_record(question: Question, answer: rag.Answer | None, error: str | None = None) -> Record:
@@ -112,7 +122,8 @@ def make_record(question: Question, answer: rag.Answer | None, error: str | None
         cited=cited, invalid_citations=invalid,
         behavior_ok=observed == expected,
         route_ok=answer is not None and answer.route == question.route,
-        citations_valid=not invalid, right_bird=right_bird, error=error)
+        citations_valid=not invalid, right_bird=right_bird, error=error,
+        has_citation=has_citation_check(expected, observed, question.route, cited))
 
 
 def write_run(records: list[Record], run_dir: Path) -> None:
@@ -139,6 +150,7 @@ def write_grades(records: list[Record], path: Path) -> None:
                              "observed": r.observed, "behavior_ok": _flag(r.behavior_ok),
                              "route_ok": _flag(r.route_ok),
                              "citations_valid": _flag(r.citations_valid),
+                             "has_citation": _flag(r.has_citation),
                              "right_bird": _flag(r.right_bird),
                              **{score: scores for score in SCORES}, "notes": ""})
 
@@ -179,9 +191,16 @@ def sheet(records: list[Record]) -> str:
 
 def load_grades(path: Path) -> list[dict]:
     """The graded CSV, checked: scores are 0, 1, 2, n/a or blank (not graded yet).
-    Raises ValueError naming the row and column."""
+    Raises ValueError naming the row and column.
+
+    A run graded before a check existed has no column for it: the check is computed
+    from the run's answers.jsonl, so old runs report it without touching the grades."""
     with path.open(newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        rows, header = list(reader), set(reader.fieldnames or ())
+    missing = [name for name in CHECKS if name not in header]
+    if missing:
+        _backfill_checks(rows, missing, path.parent / "answers.jsonl")
     for number, row in enumerate(rows, 2):  # line 1 is the header
         for score in SCORES:
             value = (row.get(score) or "").strip()
@@ -190,6 +209,19 @@ def load_grades(path: Path) -> list[dict]:
                                  f"{value!r}; use 0, 1, 2 or n/a")
             row[score] = value
     return rows
+
+
+def _backfill_checks(rows: list[dict], names: list[str], answers_path: Path) -> None:
+    computed = {}
+    if answers_path.exists():
+        for line in answers_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                record = json.loads(line)
+                computed[record["id"]] = {"has_citation": _flag(has_citation_check(
+                    record["expected"], record["observed"], record["route"], record["cited"]))}
+    for row in rows:
+        for name in names:
+            row[name] = computed.get(row["id"], {}).get(name, "")
 
 
 @dataclass(frozen=True)
@@ -205,7 +237,7 @@ class GradeSummary:
 def summarize_grades(rows: list[dict]) -> GradeSummary:
     checks = {}
     for name in CHECKS:
-        applicable = [row for row in rows if row[name] in ("yes", "NO")]
+        applicable = [row for row in rows if row.get(name, "") in ("yes", "NO")]
         checks[name] = (sum(row[name] == "yes" for row in applicable), len(applicable))
     to_grade = [row for row in rows if any(row[s] != "n/a" for s in SCORES)]
     graded = [row for row in to_grade if all(row[s] in ("0", "1", "2") for s in SCORES)]

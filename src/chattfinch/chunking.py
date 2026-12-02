@@ -68,7 +68,7 @@ def _split_oversized(text: str, budget: int, count: CountTokens) -> list[str]:
             current.append(word)
         if current:
             pieces.append(" ".join(current))
-    # Re-join neighbours that fit together, so splits don't leave crumbs.
+    # Re-join neighbors that fit together, so splits don't leave crumbs.
     merged: list[str] = []
     for piece in pieces:
         if merged and count(f"{merged[-1]} {piece}") <= budget:

@@ -156,6 +156,8 @@ def test_evaluate_retrieval_summarises_in_scope_questions_only():
     assert summary.hit_at_1 == 0.25 and summary.hit_at_k == 0.75
     assert summary.mrr == pytest.approx((1 + 1 / 2 + 1 / 4 + 0) / 4)
     assert summary.section_hit_at_k == pytest.approx(1 / 3)  # of the 3 with a section label
+    assert summary.section_hit_at_1 == pytest.approx(1 / 3)
+    assert summary.section_mrr == pytest.approx(1 / 3)  # first: rank 1; second, fourth: misses
 
 
 def test_summarize_scores_a_subset_of_results():
@@ -164,6 +166,7 @@ def test_summarize_scores_a_subset_of_results():
     summary = evaluation.summarize([first, second], k=6)
     assert (summary.n, summary.k, summary.hit_at_1, summary.hit_at_k) == (2, 6, 0.5, 1.0)
     assert summary.mrr == pytest.approx(0.75)
+    assert (summary.section_hit_at_1, summary.section_mrr) == (0.5, pytest.approx(0.75))
     assert summary.results == [first, second]
 
 

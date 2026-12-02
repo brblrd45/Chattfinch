@@ -230,3 +230,92 @@ def test_name_resolution_finds_the_bird_semantic_search_misses(built):
     query = "what does the common goatsucker eat"
     hits = rag.search(query, 5, resolve.resolve(query).species)
     assert {h["metadata"]["species_code"] for h in hits} == {"eurnig1"}
+
+
+
+# --- Neighbor expansion ---------------------------------------------------------------
+
+def test_merge_bodies_drops_the_repeated_boundary_sentence():
+    first = "Bustards fly into overhead power cables. Many are killed each year."
+    second = "Many are killed each year. Companies buried the dangerous cables."
+    assert retrieval.merge_bodies(first, second) == (
+        "Bustards fly into overhead power cables. Many are killed each year. "
+        "Companies buried the dangerous cables.")
+    assert retrieval.merge_bodies("It eats seeds.", "It nests on the ground.") == (
+        "It eats seeds. It nests on the ground.")
+    # A short coincidental repeat isn't overlap.
+    assert retrieval.merge_bodies("Seen in May.", "May is busy.") == "Seen in May. May is busy."
+
+
+LONG = make_doc("grebus1", "Great Bustard", "Otis tarda", Threats=" ".join([
+    "Ploughing destroys the steppe where bustards nest.",
+    "Intensive agriculture removes the insects that chicks eat.",
+    "Bustards often fly into overhead power cables and die.",
+    "Electricity companies buried the dangerous cables in Austria.",
+    "They marked the remaining cables with bright markers.",
+    "Hunting of adults adds to mortality in some countries.",
+    "Dogs and foxes take chicks on farmland.",
+    "Reintroduction projects in Britain began in 2004."]),
+    Diet="Great bustards eat seeds, shoots and insects.")
+
+
+@pytest.fixture(scope="module")
+def long_index(tmp_path_factory):
+    path = tmp_path_factory.mktemp("long_index")
+    chunks = chunking.chunk_corpus([LONG], embedding.count_tokens, 40, 0)  # tiny chunks
+    threats = [c for c in chunks if c.section == "Threats"]
+    assert len(threats) >= 4  # the section really is split
+    return threats, index.build_index(chunks, path)
+
+
+def as_hit(chunk, score):
+    return {"id": chunk.chunk_id, "text": chunk.text, "score": score,
+            "metadata": index.chunk_metadata(chunk)}
+
+
+def test_a_hit_gets_its_neighbors_merged_into_one_passage(long_index):
+    threats, collection = long_index
+    middle = threats[2]
+    (passage,) = retrieval.with_neighbors([as_hit(middle, 0.6)], collection=collection)
+    header, body = passage["text"].split("\n", 1)
+    assert header == "Great Bustard (Otis tarda) — Threats"
+    for neighbor in threats[1:4]:  # before, itself, after
+        assert neighbor.text.split("\n", 1)[1] in body
+    assert passage["score"] == 0.6 and passage["metadata"]["chunk_index"] == 1
+    assert passage["id"] == "+".join(c.chunk_id for c in threats[1:4])
+
+
+def test_the_cap_limits_neighbors_and_the_chunk_before_comes_first(long_index):
+    threats, collection = long_index
+    (passage,) = retrieval.with_neighbors([as_hit(threats[2], 0.6)], max_chunks=2,
+                                          collection=collection)
+    assert passage["id"] == f"{threats[1].chunk_id}+{threats[2].chunk_id}"
+
+
+def test_adjacent_hits_merge_and_passages_rank_by_their_best_hit(long_index):
+    threats, collection = long_index
+    hits = [as_hit(threats[3], 0.7), as_hit(threats[0], 0.5)]
+    passages = retrieval.with_neighbors(hits, max_chunks=2, collection=collection)
+    assert [p["score"] for p in passages] == [0.7, 0.5]
+    passages = retrieval.with_neighbors(hits, max_chunks=12, collection=collection)
+    (merged,) = passages  # 0..4 is one contiguous run once neighbors fill the gap
+    assert merged["score"] == 0.7 and merged["metadata"]["chunk_index"] == 0
+
+
+def test_passages_keep_the_order_of_their_hits_not_of_their_similarity(long_index):
+    """A reranker can put a less similar chunk first; expansion keeps its order, and
+    each passage keeps its similarity score (which the bot shows)."""
+    threats, collection = long_index
+    hits = [as_hit(threats[0], 0.5), as_hit(threats[3], 0.7)]
+    passages = retrieval.with_neighbors(hits, max_chunks=2, collection=collection)
+    assert [p["id"] for p in passages] == [threats[0].chunk_id, threats[3].chunk_id]
+    assert [p["score"] for p in passages] == [0.5, 0.7]
+
+
+def test_a_section_of_one_chunk_is_unchanged(long_index):
+    _, collection = long_index
+    diet = collection.get(where={"section": "Diet"}, include=["documents", "metadatas"])
+    hit = {"id": diet["ids"][0], "text": diet["documents"][0], "score": 0.4,
+           "metadata": diet["metadatas"][0]}
+    assert retrieval.with_neighbors([hit], collection=collection) == [hit]
+    assert retrieval.with_neighbors([], collection=collection) == []

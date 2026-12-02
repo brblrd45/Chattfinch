@@ -1,10 +1,11 @@
-"""End-to-end question answering: resolve names -> retrieve -> build prompt -> call LLM ->
-answer + sources."""
+"""End-to-end question answering: resolve names -> retrieve (-> rerank, if on) -> expand
+with neighbors -> build prompt -> call LLM -> answer + sources."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from chattfinch import config, llm, prompts, resolve, retrieval, router
+from chattfinch import rerank as reranking
 
 Generate = Callable[[str, str], str]  # (system prompt, user message) -> reply text
 Retrieve = Callable[..., list[dict]]  # retrieval.retrieve's signature
@@ -118,26 +119,41 @@ def search_text(query: str, names: list[resolve.Match]) -> str:
 
 
 def search(query: str, k: int, species: tuple[str, ...] = (),
-           retrieve: Retrieve = retrieval.retrieve) -> list[dict]:
+           retrieve: Retrieve = retrieval.retrieve, rerank: bool | None = None) -> list[dict]:
     """The `k` best chunks for `query`, from `species` only if any are given.
 
     With several species, each gets an equal share of the k places (best first
     overall), so a comparison question sees every bird it names rather than
     whichever one matches best. If the filter finds nothing, search everything.
+
+    With reranking (`rerank`, config.RERANK when None), config.RERANK_CANDIDATES
+    chunks are retrieved instead (shared between the species the same way), the
+    cross-encoder re-scores them, and the best k are kept: each species still gets
+    its share. Hits are then ordered by the cross-encoder's score.
     """
+    rerank = config.RERANK if rerank is None else rerank
+    wanted = max(k, config.RERANK_CANDIDATES) if rerank else k
+
+    def best(hits: list[dict], keep: int) -> list[dict]:
+        return reranking.rerank(query, hits, keep) if rerank else hits[:keep]
+
     if not species:
-        return retrieve(query, k=k)
+        return best(retrieve(query, k=wanted), k)
     share = -(-k // len(species))  # ceiling division
-    hits = [hit for code in species for hit in retrieve(query, k=share, species_filter=code)]
+    wanted_share = -(-wanted // len(species))
+    hits = [hit for code in species
+            for hit in best(retrieve(query, k=wanted_share, species_filter=code), share)]
     if not hits:
-        return retrieve(query, k=k)
-    return sorted(hits, key=lambda hit: hit["score"], reverse=True)[:k]
+        return best(retrieve(query, k=wanted), k)
+    order = "rerank_score" if rerank else "score"
+    return sorted(hits, key=lambda hit: hit[order], reverse=True)[:k]
 
 
 def answer(query: str, k: int = config.RETRIEVAL_K, generate: Generate = llm.generate,
            retrieve: Retrieve = retrieval.retrieve, resolver: Resolver = resolve.resolve,
            choice: str | None = None, snapshot: Callable[[], dict | None] = router.load_snapshot,
-           sightings: Callable[[str], list[dict]] = router.recent_sightings) -> Answer:
+           sightings: Callable[[str], list[dict]] = router.recent_sightings,
+           expand: Callable[[list[dict]], list[dict]] | None = None) -> Answer:
     """Answer `query` from the `k` best-matching chunks.
 
     Bird names in the query are resolved first, and retrieval is filtered to the
@@ -149,6 +165,10 @@ def answer(query: str, k: int = config.RETRIEVAL_K, generate: Generate = llm.gen
     Status questions ("Is the Saker Falcon endangered?") are answered from the IUCN
     snapshot and live ones ("seen recently?") from eBird, without retrieval or a
     model call (see router.py); `snapshot` and `sightings` supply that data.
+
+    Retrieved chunks are expanded with their neighbors in the same section and
+    merged into passages (`expand`, retrieval.with_neighbors by default), so the
+    model never sees a passage that starts or ends mid-thought.
 
     The returned sources are exactly what the model saw, numbered the way the
     answer cites them. If retrieval finds nothing, the model isn't called.
@@ -179,6 +199,7 @@ def answer(query: str, k: int = config.RETRIEVAL_K, generate: Generate = llm.gen
     if not hits:
         return Answer(query=query, text=NOTHING_RETRIEVED, declined=True, sources=[],
                       names=tuple(names))
+    hits = (expand or retrieval.with_neighbors)(hits)
     renamed = [m.renamed for m in names if m.renamed]
     reply = generate(prompts.SYSTEM_PROMPT, prompts.build_user_message(query, hits, renamed))
     text, declined, reason = parse_reply(reply)

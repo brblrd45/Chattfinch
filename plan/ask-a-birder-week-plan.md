@@ -154,7 +154,7 @@ ragas  (optional, day 5)  # LLM-as-judge eval; pulls datasets + a judge model
   - ✅ Stale-index check: the index records a SHA-256 of the corpus, and `open_collection` refuses a mismatch. It runs at `docker build` (the build fails) and at bot startup. Two tests cover it.
   - ✅ `data/private/` (the IUCN snapshot) stays out of the image; the mount (`-v "$PWD/data/private:/app/data/private:ro"`) is documented in the Dockerfile for when day 4's status answers need it.
   - ✅ Built and smoke-tested with no network and no keys: the model loads offline as the non-root user, the index opens, "where do demoiselle cranes migrate" returns Demoiselle Crane first (0.71), and the bot exits with a clear message when the token is missing.
-  - ⬜ Run it against real Telegram with `--env-file .env` (needs my keys; stop any local bot first). If the server is x86, build there or with `--platform linux/amd64`; that build hasn't been tried.
+  - ✅ Run it against real Telegram with `--env-file .env` (2026-10-18, and again 2026-12-02 after the day-6 rebuild). Still untried: an x86 build (`--platform linux/amd64`, or build on the server) if the server is x86.
 - ✅ **Eval set started** (`eval/questions.jsonl`, loaded and validated by `evaluation.py`): 19 questions, each with its type, the expected **species**, the expected section(s) where the answer lives, and whether it should be declined. 12 in-scope questions across identification, behavior, range and status; 3 that use an alternate name ("common goatsucker", "Sociable Plover", "Falco cherrug"), two of them twins of a standard-name question so the pair can be compared; 4 out-of-scope. It is the single source of the questions: the live tests read it too. A test checks every species code and section name against the corpus, so a typo can't silently lower the scores.
   - **Retrieval baseline** (`scripts/eval_retrieval.py`, free, no model calls; top 6 chunks, semantic search only): right species ranked first for **12 of 12** standard-name questions and **0 of 3** alternate-name questions (goatsucker and *Falco cherrug* miss entirely; Sociable Plover is found at rank 6). Overall hit@1 80%, hit@6 87%, MRR 0.81, right section in the top 6 87%. This is the number day 4 has to beat, and it says where: names.
   - Out-of-scope similarity scores overlap in-scope ones (Black-necked Crane 0.64, Himalayan Monal 0.60, penguins 0.44), confirming that declining can't rest on a score cutoff.
@@ -294,31 +294,156 @@ ragas  (optional, day 5)  # LLM-as-judge eval; pulls datasets + a judge model
     - The expected decline reason is read from the reference's `Decline (<reason>)` prefix; a test checks that every out-of-scope reference has one.
     - Tests in `tests/test_grading.py`. A dry run on fake answers confirmed the table.
     - **Ablation note:** grading by hand three configurations × 33 answers is too much. The **retrieval** ablation (semantic → + names) is automatic (`eval_retrieval.py --no-names`), and the hand-graded **answer** metrics are for the full system.
-    - ⬜ Run `scripts/answer_eval.py --name baseline`, grade `grades.csv`, then `scripts/score_eval.py`.
+    - ✅ **Baseline run, graded by hand** (`data/eval_runs/baseline/`, Haiku 5.5). All 46 questions behaved as expected (answered, declined with the right reason, or asked for a bird); every route right; no invented citations; every answered question cited the right bird. Scores on the 33 graded answers (mean on 0–2, share scoring 2):
+      | | faithful | complete | cited |
+      |---|---|---|---|
+      | all (33) | 1.94 (97%) | 1.82 (82%) | 1.94 (97%) |
+      | tune (24) | 1.92 (96%) | 1.88 (88%) | 1.92 (96%) |
+      | holdout (9) | 2.00 (100%) | 1.67 (67%) | 2.00 (100%) |
+      | alternate names (18) | 2.00 (100%) | 1.83 (83%) | 2.00 (100%) |
+    - **Findings from the grading notes:**
+      - **One faithfulness failure, q10** (Great Bustard threats): the answer lists threats not in the sources (faithful 0, cited 0). The one real hallucination in the run, and a tuning question, so it can be worked on.
+      - **Most "complete = 1" scores are for padding, not gaps:** q01 (the crane's call in an appearance answer), q03 (hunting behavior in a diet answer), q32 and q34 (held out) add off-topic material; only q37 (held out) omits points. The rubric's "complete" says nothing about padding, so these grades in effect also score *relevance*; worth saying so in the write-up, or adding "relevant" to the rubric.
+      - **q36 (held out):** graded cited = 0 with the note "no citations", but the stored answer cites `[1][3]`, `[6]` and `[1][6]`, all valid. Regraded to 2 / 2 / 2 (2026-11-26); the baseline scores above include the correction.
+      - **q22** (Hedge Sparrow) doesn't say it's the Dunnock. Telegram shows that above the answer, but the answer text, which is what was graded, doesn't.
+      - Held-out findings (q32, q34, q36, q37) are recorded, not tuned against.
+      - ✅ **Follow-ups done (2026-11-14):**
+        - **New mechanical check `has_citation`:** an answered descriptive question must cite at least one source (`citations_valid` passes an answer that cites nothing). Runs graded before the check existed get it computed from their `answers.jsonl`, so the baseline's grades are untouched. On the baseline: 33 of 33 pass. The check is a safeguard; it flagged nothing in this run.
+        - **Relevance folded into "complete"** in `eval/RUBRIC.md` ("does it answer the question, and only the question?"): off-topic padding scores 1, as the baseline grades already did. Folded in rather than added as a fourth score, so the baseline needn't be regraded. `eval_report.py` shows the new check as "cites a source".
+      - ✅ **Hallucination fix, steps 1 and 2 (2026-11-14).** Diagnosis of q10: not invented from general knowledge but a gap bridged. Passage [2] opened mid-thought ("The electricity companies affected have buried part of the dangerous cables…"); the sentence saying bustards are killed by overhead power cables ended the previous chunk, which ranked 7th, just outside the 6 shown, along with the section's main list of threats (ploughing, intensive agriculture, pesticides, hunting). The model inferred "power lines are a documented hazard" and pinned it on the nearest sentence (cars and wires).
+        - **1. Neighboring chunks** (`retrieval.with_neighbors`, in `rag.answer` and in the eval's bot-style retrieval): each retrieved chunk brings the chunk before it, then the chunk after, from the same section, until 12 chunks are in use (`CONTEXT_MAX_CHUNKS`). Consecutive chunks merge into one passage with one header, the chunker's repeated boundary sentence dropped (`merge_bodies`), ranked by its best hit. For q10 the prompt now holds the whole "Threats and conservation status" section (4 chunks). Chunks shown per question: median 8, at most 12 (was 6), so roughly 1,600–2,400 tokens of context. The retrieval table doesn't move: its section metric already counted a single chunk of the right section as a hit, so it can't see completeness within a section; the answers will show it.
+        - **2. Prompt rule:** cite a source only for what it says itself; an excerpt can begin or end mid-topic, so a reference it doesn't explain ("the dangerous cables") is not to be filled in from another source's context or general knowledge.
+        - Tests: merging and the boundary repeat, the cap and the before-first order, adjacent hits merging, single-chunk sections unchanged, expansion skipped when nothing is retrieved, the prompt rule.
+        - ✅ **Re-run with neighbor expansion** (`data/eval_runs/neighbors/`, 2026-11-26; q10, q04, q11, q12, q23, q25, q37). The first attempt failed on an expired Anthropic key (every question `LLMError: No valid Anthropic credentials`); rerun after replacing it. All 7 pass every mechanical check.
+          - **q10 is fixed:** faithful 0 → 2, cited 0 → 2 (complete stays 2). The answer now draws on the full "Threats and conservation status" section.
+          - **All 7 graded: 2 / 2 / 2 on every question.** The same 7 in the baseline averaged faithful 1.71, complete 1.86, cited 1.71 (q10 at 0 / 2 / 0, q37 at 2 / 1 / 2); now 2.00 on all three. Besides fixing q10, the merged passages also gave q37 (held out, never tuned against) the details it had omitted. The full re-run and regrade of all 46 waits for the day-6 support check.
+          - **Caveat: small sample.** Seven questions, with the gain coming from two of them (q10, q37): evidence that expansion helps on these cases, not a statistically significant improvement. The full 46-question re-run is the better test, and even that set is small.
+          - Grading slip, fixed: the q10 grade had first gone into `baseline/grades.csv`. Baseline q10 is back to its committed 0 / 2 / 0, and the 2 / 2 / 2 is on the new run.
+        - ✅ Live test passed after the prompt change (`.venv/bin/pytest tests/test_answer_live.py --live`).
+        - ✅ **Deployed** (2026-11-26): image rebuilt, container `chattfinch` restarted with the snapshot mount (the old `chirpbot` container removed). In Telegram, "What are the main threats to the Great Bustard?" was answered from 4 merged passages in 5.0 s (2–4 s before expansion: more context to read). The log's one warning, "Could not reach the Hub … offline mode is enabled", is expected: the model is baked into the image and loads from cache.
 - A script that runs the whole eval and dumps a results table (semantic-only vs. + name resolution vs. + routing; + hybrid only if step 5 is built), with held-out questions as a separate row.
+  - ✅ **`scripts/eval_report.py`** (2026-11-14) prints the whole eval as one Markdown report, and `--out` writes it to a file (e.g. for the README). Three sections: retrieval, semantic only vs. + name resolution (hit@1 / section hit), measured live against the index, by tune/holdout × standard/alternate names; routing (46 of 46 on the expected path); and the hand-graded answer scores from the newest graded run (or `--run`), by tune, holdout, standard and alternate names. No model calls. The answer scores describe the full system only: grading every configuration by hand isn't practical, so the configuration comparison is the retrieval one. The "search the way the bot does" step moved to `evaluation.retrieve_as_the_bot_does`, shared with `eval_retrieval.py`.
 
 **Test**
-- The eval runs end-to-end and reports numbers.
-- Confirm whether the ablation shows the expected story (name resolution > semantic on alternate-name queries). If it doesn't, that's a finding; report it honestly.
+- ✅ The eval runs end-to-end and reports numbers (`answer_eval.py` → hand grading → `eval_report.py`).
+- ✅ Confirm whether the ablation shows the expected story (name resolution > semantic on alternate-name queries). If it doesn't, that's a finding; report it honestly.
+  - It does. Right bird first on alternate-name questions: 36% → 100% (tune), 57% → 100% (held out); right section in the top 6 overall: 67% → 97%. Standard-name questions were already at 100% / 92% and don't change. Also a finding: on this set, retrieval is no longer the bottleneck; the remaining answer-quality issues (padding, one hallucination, one uncited answer) sit in generation.
 
 **End of day:** quantitative evidence the system works, with an ablation.
 
 ---
 
-## Day 6 — Cross-encoder reranker + buffer
+## Day 6 — Cross-encoder reranker + buffer ✅ done
 
 This day is **explicitly the buffer**: if days 1–5 overran, spend it finishing them and skip or shrink the reranker. BM25 (day 4, step 5) is an option for spare time here, not a must.
 
-**Implement (stretch)**
-- Add a reranking stage: retrieve a wider candidate set (say the top 20), re-score with a cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`), and keep the top 6 for the prompt (the same count as day 3, so the ablation compares like with like).
-- Make it a config flag so I can run the eval with and without it.
-- If RAGAS was deferred from day 5, add it here.
+**Implement first: automatic support check** (added 2026-11-14, from the q10 hallucination) ✅
+- ✅ After an answer is written, check each sentence against the passages it cites, with a second cheap model call (Haiku) or a small entailment (NLI) model, and flag sentences their sources don't support.
+- ✅ Use it in the eval first: an automatic faithfulness score next to the hand-graded one, to see whether it agrees with my grades (the baseline and the neighbors run are the test set). If it agrees well, it takes over most of the faithfulness grading.
+- ✅ Decided: not live for now (it stays eval-only; see below). Only then consider it live: drop or mark unsupported sentences before replying. It adds a call (cost and a second or two of latency) to every descriptive answer, so measure that first.
+- Ahead of the reranker in priority: the baseline's one faithfulness failure came from generation, and retrieval already finds the right bird for every question.
+- ✅ **Built (2026-11-26), eval-only** (`support.py`, `scripts/check_support.py`):
+  - **Input:** the answer split into numbered sentences, each with the citation numbers it carries, plus the passages the answer cites (uncited passages are left out, so they can't lend support).
+  - **Judge:** one call per answer to Claude Haiku 5.5 (`JUDGE_MODEL`, `JUDGE_EFFORT` in config), with structured outputs so the reply is always schema-valid JSON. One verdict per sentence: supported / partial / unsupported / not_a_claim, with a reason. The definitions follow the rubric's "faithful": judged against each sentence's *own* cited passages, so support from another passage doesn't count, and a factual claim with no citation is unsupported.
+  - **Answer score:** 0 if any sentence is unsupported, 1 if any is partial, else 2, the same scale as the hand grade.
+  - **Script:** runs over stored runs (nothing regenerated), saves verdicts to `<run>/support.jsonl` and skips answers already judged. It compares with the hand grades: an agreement table, exact agreement for tune and holdout separately, how many hand-graded 0s it also scored 0, and every disagreement with the flagged sentences.
+  - New `llm.generate_json` for schema-constrained replies; `llm.generate` unchanged.
+  - Checked on stored data without a judge call: the baseline's q10 splits into 8 sentences, sentence 6 being the power-line claim. Both runs: 40 answers, 147 sentences in the baseline's 33; well under a cent with Haiku.
+  - If the judge's prompt gets tuned against these results, the held-out agreement is the number to trust.
+- ✅ **First run (2026-11-26): failed the bar.** Exact agreement with the hand "faithful" grade 12 of 40 (30%); the baseline's q10 scored 1, not 0 (right sentence flagged, but called partial). Diagnosis, mostly a design error rather than the judge:
+  - **24 of the 28 marked-down 2s came from the "no citation = unsupported" rule.** The bot often cites once at the end of a run of sentences, and opens with an uncited summary sentence; the content was in the passages. That is the "cited" score's business, folded into faithfulness by mistake. This also explains the original "no citations" note on q36.
+  - **The judge never saw the names note,** so "common goatsucker", "Otis tarda", "Chettusia gregaria" counted as unsupported.
+  - **Too lenient on inference:** q10's power-line claim was flagged but called partial.
+  - **Some fair catches, stricter than the hand grades:** dropped hedges ("could lead to" stated as "a major threat", "likely" stated as fact, "seemingly preferred"), and q37's "Sources 1 and 4 describe this" when 4 doesn't. I'll review those grades. A few judge errors too (q28: the passage's "stoop" is a dive).
+- ✅ **Revised check (version 2):**
+  - **Two questions per sentence:** *faithful* (supported by any passage the bot was shown?) and *cited* (does the citation covering it support it?), giving automatic faithful and cited scores to compare with both hand columns.
+  - **Citations carry back within a paragraph:** a sentence without one is covered by the next cited sentence's. A claim with no covering citation is uncited: a cited problem, not a faithful one.
+  - **The judge sees the names note,** and naming isn't a claim.
+  - **"Partial" is reserved for minor details;** an inferred main point is unsupported.
+  - **Cited score:** 2 if every claim's citation supports it, 0 if nothing is cited or most citations fail, else 1.
+  - Old saved verdicts are re-judged automatically.
+  - **Caveat:** the fixes came from disagreements in both splits, so the held-out agreement is no longer a clean test of the judge. The judge is calibrated on all 40 graded answers, and its real test is the next full run.
+- ✅ **Version 2 run (2026-11-28)** over both runs (40 answers; the v1 verdicts had no `version` field, so all were re-judged):
+  | | v1 | v2 |
+  |---|---|---|
+  | faithful, exact agreement | 12/40 (30%) | 23/40 (57%): tune 18/30, holdout 5/10 |
+  | cited, exact agreement | n/a | 35/40 (88%): tune 26/30, holdout 9/10 |
+  | baseline q10 (the one real failure) | faithful 1 | faithful 1, cited 2 (hand: 0 / 0) |
+  - **The uncited-sentence false alarms are gone** (citation carry-back works), but the judge now **over-flags hedges**: 16 of the 17 faithful disagreements are hand 2 → check 1 or 0, almost all "dropped a hedge" (*often*, *averages*, *may*, *likely*).
+  - **It still misses the real hallucination:** baseline q10's "Power lines are a documented hazard" is called *partial* ("drops 'occasionally'") instead of *unsupported*, though the prompt says an inferred main point is unsupported. On cited it scores q10 a 2.
+  - **Three false 0s** (hand 2): baseline q11 ("taken less often": a fair minor catch, but partial at most); neighbors q10 (flags "perhaps red foxes" for dropping a hedge the answer *keeps*: a judge misread); neighbors q37 ("may produce" → "produces": minor).
+  - **Fair catches, checked against the passages:** baseline q11 "taken less often" (not in passage 1), q26 "seemingly preferred"/"can include" dropped, neighbors q11 "it is likely" dropped (carrion and kills), baseline q37 "Sources 1 and 4 describe this" (passage 4 has no clash text). All minor, so at most faithful 1.
+  - **Judge errors:** neighbors q10 "perhaps" (kept, not dropped), baseline q11 "mainly … small mammals" (passage 5 says rodents and lagomorphs are usually favored), q26 "in winter" (the previous sentence already sets the Spanish population).
+- ✅ **Regraded** the fair catches and my too-lenient grades (2026-11-30): baseline q26 now carries the 1 / 2 / 2 that had been entered on q25 by mistake (q25 back to 2 / 2 / 2), and neighbors q11 is corrected.
+- ✅ **First clean test: the `rerank` run (2026-12-02).** The judge was never tuned on it. Agreement with my hand grades (33 answers):
+  - **faithful:** exact 24/33 (73%): tune 17/24, holdout 7/9. It scored below 2 on 3 of my 4 answers below 2.
+  - **cited:** exact 29/33 (88%).
+  - **Its 0s are the serious ones.** It scored exactly two answers 0, q26 (a hedged "likely because" stated as fact) and q29 (an invented "Kazakhstan link" to the subspecies *harterti*), the two I'd single out as serious. q29 I had graded 2, so the check caught something I missed.
+  - **Its 1s are the minor slips I'd accept** (dropped *often*, *averages*, *southern*). The one uncited sentence (q27) is a summary line opening the answer, with the facts cited below it.
+- ✅ **Decision: the check does the first pass of faithfulness grading, and its prompt stays as it is.** Loosening it would hide the minor slips, which are still worth seeing, and tuning it on these results would use up the clean test. What changes is how it's read:
+  - **Read by hand:** every *unsupported* sentence and every claim with no citation.
+  - **Minor:** *partial* support, and a citation to the wrong passage when the right one was also shown.
+  - `check_support.py` now prints these counts for each run, then every serious sentence in full under "Read these" (`support.problems`, tested in `test_support.py`). That part needs no hand grades, so it's how a new run is checked. On `rerank`: 3 unsupported sentences in 2 answers and 1 uncited (read these); 11 partial and 3 wrong-passage citations (minor).
+  - Still eval-only; not used live.
 
-**Test**
-- Re-run the day-5 eval with reranking on; compare recall@k and the answer-quality rubric against the day-5 numbers. Add the row to the ablation table.
-- Confirm latency is still acceptable for a chat reply (a few seconds) (rerank a bounded candidate set, not the whole corpus).
+**Implement (stretch)** ✅
+- ✅ Add a reranking stage: retrieve a wider candidate set (say the top 20), re-score with a cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`), and keep the top 6 for the prompt (the same count as day 3, so the ablation compares like with like).
+- ✅ Make it a config flag so I can run the eval with and without it.
+- ✅ Decided: no RAGAS. The support check (above) does the faithfulness judging instead, and its agreement with the hand grades is measured.
+- ✅ **Built (2026-11-28), on for the bot since 2026-12-02** (`rerank.py`; `RERANK`, `RERANK_MODEL`, `RERANK_CANDIDATES = 20` in config):
+  - `rag.search` retrieves 20 candidates instead of 6, the cross-encoder scores each (question, chunk) pair (chunk header included, so it sees the bird and section), and the best 6 are kept. **With several birds, each keeps its share**: the 20 candidates are split between the species and each is reranked down to its share of the 6, so a comparison question still sees both birds.
+  - Hits carry a `rerank_score`; `score` stays cosine similarity, because Telegram shows it as "Similarity to the question".
+  - `with_neighbors` now orders passages by their best hit's **position** rather than its similarity (the same order as before without reranking), so the reranked order carries through expansion.
+  - `retrieval.warm_up` loads the cross-encoder at startup when `RERANK` is on (2.3 s).
+  - **Flags:** `eval_retrieval.py` and `answer_eval.py` follow `config.RERANK`; `--rerank` / `--no-rerank` override it for a run (`answer_eval.py` writes the setting to the run's `settings.txt`). `eval_report.py` has a "+ reranker" column.
+  - **New retrieval metrics: section@1 and section MRR.** The old "section in the top 6" was at 97% and couldn't show a reranker's gain, which is mostly in getting the right section to the **top** of the list.
+  - Tests: candidate count and keep-k, the reranker's order with similarity kept, per-species shares under reranking, the config default, ordering through neighbor expansion, the new metrics (`tests/test_rerank.py`, `test_rag.py`, `test_index.py`, `test_evaluation.py`).
+  - ✅ **Turned on (2026-12-02):** `RERANK = True`, and the Dockerfile downloads the cross-encoder at build time beside the embedding model (the image runs with `HF_HUB_OFFLINE=1`; its `RERANK_MODEL` build arg must match config's). `test_rag.py` keeps the real model out of the pipeline tests, and checks the default is on. Can be turned off again with `RERANK = False`.
+  - ✅ **Deployed (2026-12-02):** image rebuilt and the `chattfinch` container replaced, with the reranker and the own-words prompt. In the container's log, the cross-encoder loads at startup from the image (offline) in under 0.2 s, and the first question was answered in 3.4 s (descriptive, 4 sources). `RERANK` is `True` inside the container.
 
-**End of day:** a resolve → retrieve → rerank pipeline with numbers showing what each stage contributes, or a documented decision to skip it.
+**Test** ✅
+- ✅ Re-run the day-5 eval with reranking on; compare recall@k and the answer-quality rubric against the day-5 numbers. Add the row to the ablation table.
+  - ✅ **Retrieval (2026-11-28, free):** hit@1 / section@1 / section in the top 6:
+    | | n | names & neighbors | + reranker |
+    |---|---|---|---|
+    | tune | 24 | 100% / 67% / 96% | 100% / 96% / 100% |
+    | holdout | 9 | 100% / 89% / 100% | 100% / 89% / 100% |
+    | all | 33 | 100% / 73% / 97% | 100% / 94% / 100% |
+
+    The right section moves to the top for 8 questions (q02, q07, q10, q14, q21, q23, q25 tune; q29 held out); q28 goes from a miss to rank 2; one held-out question gets worse (q30, rank 1 → 2). **Held out, no net change (8/9 both ways).** Nothing was tuned (off-the-shelf model, the plan's 20 candidates), but the gain is on tune questions with room to improve, and the 9 held-out ones had almost none. Small set, so this is suggestive, not proof.
+  - ✅ **Answer run generated** (`data/eval_runs/rerank/`, all 46, Haiku 5.5, neighbors + reranker): 46/46 behavior, route and valid citations, 33/33 cite a source, 37/37 right bird.
+  - ✅ **Graded by hand** (2026-11-30, 33 answers): faithful 1.88 (88% scoring 2), complete 1.88 (88%), cited 1.97 (97%); held out 2.00 / 1.89 / 2.00. Comparing it with the baseline mixes two changes (neighbors and reranker), and the baseline grades have since been made stricter, so this is not a clean before/after. Its grading notes led to the prompt work below.
+  - Note: `eval_report.py` uses the run with the newest `grades.csv`, and the newer runs below have ungraded ones; pass `--run`.
+- ✅ Confirm latency is still acceptable for a chat reply (a few seconds) (rerank a bounded candidate set, not the whole corpus).
+  - Retrieval for the 33 descriptive questions on the dev Mac, models warm: **median 34 → 191 ms, p90 41 → 291 ms, max 354 ms**. That's +0.16 s on a ~5 s reply. The server's CPU may be slower; check the log's timing after deploying if it's turned on.
+
+**Added: answers in their own words** (2026-11-30, from grading the rerank run) ✅
+- **The problem:** answers copied the sources, sometimes absurdly ("The Lapland Bunting is the Lapland Longspur (Calcarius lapponicus), also known as the Lapland bunting [5]"). Measured as the share of answer words in runs of 8 or more copied from a source: baseline 28%, rerank 32%. The prompt never asked for rewording, and its only rule on names said the user's name *may* be added, not how.
+- **Tried on the 24 tune questions** (stored sources, so only the prompt changed; held-out questions not used):
+  | Prompt | Copied | Median words | Notes |
+  |---|---|---|---|
+  | unchanged | 30% | 86 | |
+  | "use your own words" | 29% | 88 | no effect |
+  | worked example + reminder after the question (`own-words`) | 11–15% | 86–98 | but the meaning drifted: in the full run, 15 of 24 tune answers had a factual slip, 3 serious ("also breeds in other places", "the main threat", measurements "from European adults") |
+  | strict "same meaning" rules only | 32% | 65 | accurate, but the copying came back |
+  | **both: "a new sentence, with the same meaning"** | **14–18%** | **62–66** | 8 small slips, none serious; a few main points left out |
+  High effort was slower and no better. A second call that rewrites copied phrases reached 5% but read stiffly and changed meanings.
+- **In `prompts.py` now:**
+  - A worked example of copied / changed / right wording (Northern Lapwing, not an eval bird), and rules: keep or truly replace every word the meaning depends on (certainty, frequency, time, place, season, sex, age, subspecies or population); add no ranking, comparison, cause or conclusion the source doesn't state.
+  - **A subspecies rule** (2026-12-02): a fact about one subspecies or population is stated as about that one, never as about the species or the bird in a country.
+  - The canonical name comes first, with the user's name once in parentheses, needing no citation.
+  - Answer only what was asked; at most about 150 words for a broad question (raised from 100, which cut main points from q09, q12, q22 and q25).
+  - A one-line reminder after the question.
+  - Tests in `test_prompts.py`. The live test passed (46/46) with the final wording before the 150-word limit and the subspecies rule; the final run below covers those two.
+- **Held-out caveat: q29 is no longer clean.** It's held out, but its `rerank` answer (the invented *harterti* link, which I'd graded 2) prompted the subspecies rule. Its later scores show whether the rule works, not whether the prompt generalizes. q36 (*ginginianus*) is held out too and wasn't looked at for this.
+- Runs: `own-words` (all 46, first version, not graded; read through once), `own-words-v2-tune` (tune only, final wording before the 150-word limit and the subspecies rule; read through once).
+- ✅ **Final run (2026-12-02):** `final1` (all 46, reranker on, final prompt), checked with `check_support.py`; not graded by hand. (`final` is the same code, run before rerank q29's grade was updated, so `final1` is the one to report.)
+  - 46/46 behavior, 33/33 cite a source, 37/37 right bird.
+  - Support check: faithful 1.82 (85% scoring 2), cited 1.97 (97%); held out 1.89 / 2.00. 5 partial and 1 wrong-passage citation (minor); **1 sentence to read** (q10, a list of habitat threats), which I read and accept.
+  - For comparison, the same check on `rerank` gave faithful 1.64 (70%) and cited 1.91 (91%), with 3 answers to read. Both are the judge's scores, so the comparison is like with like; it isn't a hand grade.
+- ✅ **`eval_report.py` shows the check's scores** (2026-12-02): when a run has a `support.jsonl`, a second answers table gives the check's faithful and cited scores and the answers to read, by the same groups as the hand grades, plus its exact agreement with the hand grades where there are any. The check's version moved to `support.CHECK_VERSION`; `support.load_checks` and `support.summarize_checks` are tested in `test_support.py`. Use `--run data/eval_runs/final1`.
+
+**End of day:** ✅ a resolve → retrieve → rerank pipeline with numbers showing what each stage contributes, or a documented decision to skip it. Done: the reranker is on in the deployed bot, and `eval_report.py` shows retrieval by stage (semantic only, + name resolution & neighbors, + reranker) plus the final run's answer scores.
 
 ---
 

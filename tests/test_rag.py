@@ -4,13 +4,28 @@ from dataclasses import replace
 
 import pytest
 
-from chattfinch import config, llm, prompts, rag
+from chattfinch import config, llm, prompts, rag, retrieval
 from chattfinch.resolve import Match, Resolution
 from test_prompts import hit
 
 HITS = [hit(), hit(common="Red-footed Falcon", scientific="Falco vespertinus",
                    section="Dietary habits", body="Nestlings eat beetles.", code="reffal1",
                    score=0.6)]
+
+
+
+@pytest.fixture(autouse=True)
+def no_reranker(monkeypatch):
+    """The reranker loads a real model; these tests turn it on themselves when they
+    test it (with a fake), and otherwise keep it off."""
+    monkeypatch.setattr(config, "RERANK", False)
+
+
+@pytest.fixture(autouse=True)
+def no_neighbor_expansion(monkeypatch):
+    """Expansion reads the real index; these tests are about the pipeline around it
+    (the expansion itself is tested in test_index.py)."""
+    monkeypatch.setattr(retrieval, "with_neighbors", lambda hits: hits)
 
 
 class FakeModel:
@@ -239,6 +254,62 @@ def test_search_falls_back_to_everything_when_the_filter_finds_nothing():
     assert calls == ["nosuch1", None]
 
 
+def fake_rerank(calls):
+    """Stands in for rerank.rerank: rates hits by their body length, longest first."""
+    def rerank(query, hits, k):
+        calls.append((query, [h["id"] for h in hits], k))
+        rated = [{**h, "rerank_score": float(len(h["text"]))} for h in hits]
+        return sorted(rated, key=lambda h: h["rerank_score"], reverse=True)[:k]
+    return rerank
+
+
+def test_search_with_reranking_rates_a_wider_candidate_set_and_keeps_k(monkeypatch):
+    monkeypatch.setattr(config, "RERANK_CANDIDATES", 5)
+    reranked = []
+    monkeypatch.setattr(rag.reranking, "rerank", fake_rerank(reranked))
+    candidates = [hit(body="x" * n, score=1 - n / 100) for n in (1, 2, 3, 4, 5)]
+    candidates = [{**h, "id": f"c{i}"} for i, h in enumerate(candidates)]
+    asked = []
+
+    def retrieve(query, k, species_filter=None):
+        asked.append(k)
+        return candidates[:k]
+    hits = rag.search("q", 2, retrieve=retrieve, rerank=True)
+    assert asked == [5]
+    assert reranked == [("q", ["c0", "c1", "c2", "c3", "c4"], 2)]
+    assert [h["id"] for h in hits] == ["c4", "c3"]  # the reranker's order, not similarity
+    assert [h["score"] for h in hits] == [0.95, 0.96]  # similarity kept for display
+
+
+def test_search_with_reranking_still_shares_the_places_between_species(monkeypatch):
+    monkeypatch.setattr(config, "RERANK_CANDIDATES", 6)
+    reranked = []
+    monkeypatch.setattr(rag.reranking, "rerank", fake_rerank(reranked))
+    bodies = {"a": ["a" * 10, "a" * 20, "a" * 30], "b": ["b", "bb", "bbb"]}
+    asked = []
+
+    def retrieve(query, k, species_filter=None):
+        asked.append((k, species_filter))
+        return [{**hit(code=species_filter, body=body), "id": f"{species_filter}{i}"}
+                for i, body in enumerate(bodies[species_filter][:k])]
+    hits = rag.search("q", 4, ("a", "b"), retrieve, rerank=True)
+    assert asked == [(3, "a"), (3, "b")]  # 6 candidates, shared
+    assert [k for _, _, k in reranked] == [2, 2]  # each species keeps its share of 4
+    # Every species keeps its share even though the reranker rates all of a above b.
+    assert [h["id"] for h in hits] == ["a2", "a1", "b2", "b1"]
+
+
+def test_search_follows_the_config_flag_by_default(monkeypatch):
+    reranked = []
+    monkeypatch.setattr(rag.reranking, "rerank", fake_rerank(reranked))
+    retrieve = fake_retrieve()
+    rag.search("q", 2, retrieve=retrieve)
+    assert reranked == []
+    monkeypatch.setattr(config, "RERANK", True)
+    rag.search("q", 2, retrieve=retrieve)
+    assert len(reranked) == 1 and retrieve.calls[-1] == ("q", config.RERANK_CANDIDATES)
+
+
 def test_search_text_swaps_each_renamed_bird_for_its_canonical_name():
     query = "Is the common goatsucker bigger than the Cat Owl or a Tawny Owl?"
     names = [replace(GOATSUCKER, span=(7, 24)),
@@ -248,3 +319,30 @@ def test_search_text_swaps_each_renamed_bird_for_its_canonical_name():
         "Is the Eurasian Nightjar bigger than the Tawny Owl or a Tawny Owl?")
     assert rag.search_text(query, []) == query
     assert rag.search_text(query, [GOATSUCKER]) == query  # no span: left alone
+
+
+def test_hits_are_expanded_before_the_model_sees_them():
+    merged = [hit(body="The cables killed birds. The companies buried them.", score=0.7)]
+    seen = []
+
+    def expand(hits):
+        seen.append(hits)
+        return merged
+    model = FakeModel()
+    result = rag.answer("q", generate=model, retrieve=fake_retrieve(), expand=expand)
+    assert seen == [HITS]
+    assert "The cables killed birds. The companies buried them." in model.calls[0][1]
+    assert [s.text for s in result.sources] == ["The cables killed birds. The companies buried them."]
+
+
+def test_nothing_retrieved_skips_expansion():
+    def expand(hits):
+        raise AssertionError("should not expand an empty result")
+    result = rag.answer("q", generate=FakeModel(), retrieve=fake_retrieve([]), expand=expand)
+    assert result.text == rag.NOTHING_RETRIEVED
+
+
+def test_the_reranker_is_on_for_the_bot():
+    """config.RERANK as shipped (the autouse fixture turns it off for the other tests)."""
+    import importlib
+    assert importlib.reload(config).RERANK is True

@@ -42,6 +42,10 @@ RUN pip install torch --index-url https://download.pytorch.org/whl/cpu \
 # (the model isn't in the cache and downloads are off) rather than run another model.
 ARG EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('${EMBEDDING_MODEL}')"
+# The day-6 reranker's cross-encoder, for the same reason. Must match RERANK_MODEL in
+# config.py while RERANK is on; with RERANK off it's simply unused.
+ARG RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
+RUN python -c "from sentence_transformers import CrossEncoder; CrossEncoder('${RERANK_MODEL}')"
 ENV HF_HUB_OFFLINE=1
 
 # config.py finds data/ relative to its own path (parents[2]), so run from

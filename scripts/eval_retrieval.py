@@ -4,10 +4,13 @@
     .venv/bin/python scripts/eval_retrieval.py -k 20
     .venv/bin/python scripts/eval_retrieval.py --show-holdout
     .venv/bin/python scripts/eval_retrieval.py --no-names     # semantic search only
+    .venv/bin/python scripts/eval_retrieval.py --no-rerank    # without the reranker
 
 By default retrieval runs as the bot runs it: bird names in the question are
 resolved first (resolve.py) and the search is filtered to the species they name.
---no-names turns that off, for the day-3 baseline.
+--no-names turns that off, for the day-3 baseline. The day-6 cross-encoder
+reranker (config.RERANK_CANDIDATES candidates, the best k kept) follows
+config.RERANK, as the bot does; --rerank / --no-rerank override it.
 
 For each in-scope question it reports where the first chunk from the expected
 species ranks, and whether a chunk from the expected section was retrieved. Run it
@@ -20,14 +23,15 @@ held-out totals to check that a change generalizes rather than fits the tuning s
 
 import argparse
 
-from chattfinch import config, evaluation, rag, resolve, retrieval, router
+from chattfinch import config, evaluation, resolve, retrieval, router
 
 
 def print_metrics(label: str, summary: evaluation.RetrievalSummary) -> None:
     if not summary.n:
         return
     print(f"  {label:32} {summary.n:>3}  {summary.hit_at_1:>6.0%} {summary.hit_at_k:>6.0%} "
-          f"{summary.mrr:>6.2f} {summary.section_hit_at_k:>8.0%}")
+          f"{summary.mrr:>6.2f} {summary.section_hit_at_k:>8.0%} {summary.section_hit_at_1:>10.0%} "
+          f"{summary.section_mrr:>11.2f}")
 
 
 def main() -> None:
@@ -38,19 +42,22 @@ def main() -> None:
                         help="also list the held-out questions one by one")
     parser.add_argument("--no-names", action="store_true",
                         help="don't resolve bird names first (semantic search only)")
+    parser.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=None,
+                        help=f"rerank the top {config.RERANK_CANDIDATES} with the cross-encoder "
+                             f"(default: config.RERANK, now {config.RERANK})")
     args = parser.parse_args()
+    if args.no_names and args.rerank:
+        parser.error("--rerank applies to the bot's retrieval; drop --no-names")
+    rerank = config.RERANK if args.rerank is None else args.rerank
 
-    if args.no_names:
-        retrieve = retrieval.retrieve
-    else:
-        def retrieve(query, k):  # as rag.answer does it
-            resolution = resolve.resolve(query)
-            return rag.search(rag.search_text(query, list(resolution.species_matches)), k,
-                              resolution.species)
+    retrieve = (retrieval.retrieve if args.no_names
+                else lambda query, k: evaluation.retrieve_as_the_bot_does(query, k, rerank=rerank))
 
     questions = evaluation.load_questions()
     summary = evaluation.evaluate_retrieval(questions, retrieve, args.k)
-    print(f"Retrieval: {'semantic only' if args.no_names else 'name resolution + semantic'}\n")
+    label = ("semantic only" if args.no_names else "name resolution + semantic"
+             + (" + reranker" if rerank else ""))
+    print(f"Retrieval: {label}\n")
     shown = [r for r in summary.results if args.show_holdout or r.question.split != "holdout"]
 
     print(f"{'id':4} {'type':15} {'species':>7} {'section':>7}  question")
@@ -73,8 +80,10 @@ def main() -> None:
 
     print(f"\nTop {summary.k} chunks. hit@1: the top chunk is from the right species; "
           f"hit@{summary.k}: any is; MRR: mean 1/rank;\nsection: a chunk from the right "
-          f"species and section was retrieved.\n")
-    print(f"  {'':32} {'n':>3}  {'hit@1':>6} {f'hit@{summary.k}':>6} {'MRR':>6} {'section':>8}")
+          f"species and section was retrieved; section@1: it is the top passage; section "
+          f"MRR: mean 1/rank of it.\n")
+    print(f"  {'':32} {'n':>3}  {'hit@1':>6} {f'hit@{summary.k}':>6} {'MRR':>6} {'section':>8} "
+          f"{'section@1':>10} {'section MRR':>11}")
     tune = lambda q: q.split == "tune"
     print_metrics("tune: standard names", subset(lambda q: tune(q) and "alias" not in q.tags))
     print_metrics("tune: alternate names", subset(lambda q: tune(q) and "alias" in q.tags))

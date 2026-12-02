@@ -134,6 +134,25 @@ def load_questions(path: Path = QUESTIONS_PATH) -> list[Question]:
     return questions
 
 
+def retrieve_as_the_bot_does(query: str, k: int, rerank: bool | None = None) -> list[dict]:
+    """Retrieval as rag.answer runs it: bird names resolved first, the search
+    filtered to the species they name, with canonical names in the search text,
+    reranked if `rerank` (config.RERANK when None), and the hits expanded with their
+    neighboring chunks into passages."""
+    from chattfinch import rag, resolve  # rag imports router, which this module also uses
+    from chattfinch import retrieval
+    resolution = resolve.resolve(query)
+    return retrieval.with_neighbors(
+        rag.search(rag.search_text(query, list(resolution.species_matches)), k,
+                   resolution.species, rerank=rerank))
+
+
+def retrieve_with_reranking(query: str, k: int) -> list[dict]:
+    """retrieve_as_the_bot_does with the cross-encoder reranker on, whatever
+    config.RERANK says: the ablation's "+ reranker" configuration."""
+    return retrieve_as_the_bot_does(query, k, rerank=True)
+
+
 def section_matches(section: str, expected: tuple[str, ...]) -> bool:
     """True if `section` is one of `expected` or a subsection of one."""
     return any(section == name or section.startswith(name + " > ") for name in expected)
@@ -180,6 +199,10 @@ class RetrievalSummary:
     hit_at_k: float  # ... with any of the k chunks from an expected species
     mrr: float  # mean of 1/rank of the first expected-species chunk (0 if absent)
     section_hit_at_k: float  # ... with a chunk from an expected species *and* section
+    # The same, at the top: the first passage is from the right species and section
+    # (the day-6 reranker's job), and the mean of 1/rank of the first such passage.
+    section_hit_at_1: float
+    section_mrr: float
     results: list[RetrievalResult] = field(default_factory=list)
 
 
@@ -202,6 +225,10 @@ def summarize(results: list[RetrievalResult], k: int) -> RetrievalSummary:
         mrr=share(sum(r.reciprocal_rank for r in results), n),
         section_hit_at_k=share(sum(r.section_rank is not None for r in with_sections),
                                len(with_sections)),
+        section_hit_at_1=share(sum(r.section_rank == 1 for r in with_sections),
+                               len(with_sections)),
+        section_mrr=share(sum(1 / r.section_rank for r in with_sections if r.section_rank),
+                          len(with_sections)),
         results=results)
 
 

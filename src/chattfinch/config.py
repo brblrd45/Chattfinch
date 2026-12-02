@@ -39,11 +39,28 @@ CHUNK_OVERLAP_TOKENS = 30  # a chunk's last sentence repeats in the next if this
 INDEX_COLLECTION = "birds"
 
 # --- Answer generation ---
-RETRIEVAL_K = 6  # chunks shown to the model per question (~1,200 tokens of context)
+RETRIEVAL_K = 6  # chunks retrieved per question (~1,200 tokens of context)
+# Each retrieved chunk also brings its neighbors in the same section (the chunk
+# before first), merged into one passage, so no passage starts or ends mid-thought.
+# This caps the total chunks shown to the model (~2,400 tokens at most).
+CONTEXT_MAX_CHUNKS = 12
+# Cross-encoder reranking (day 6, rerank.py): retrieve RERANK_CANDIDATES chunks,
+# re-score each against the question with the cross-encoder, keep the best
+# RETRIEVAL_K. On since day 6 (better section@1, about +0.16 s per question); the eval
+# scripts' --no-rerank turns it off for a run. The Dockerfile downloads RERANK_MODEL
+# at build time, so the two must match.
+RERANK = True
+RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+RERANK_CANDIDATES = 20
 # Haiku is the cheapest current Claude model ($0.10 in / $0.50 out per million tokens),
 # chosen to keep costs down; a question costs a small fraction of a cent.
 LLM_MODEL = "claude-haiku-5-5"
 LLM_EFFORT = "medium"  # low | medium | high | xhigh | max: thoroughness vs. cost and speed
+# The support check's judge (support.py): does each answer sentence follow from the
+# passages it cites? Eval-only for now (day 6). If its verdicts disagree with the
+# hand grades, a stronger judge model is the first thing to try.
+JUDGE_MODEL = "claude-haiku-5-5"
+JUDGE_EFFORT = "medium"
 
 # --- Query routing (day 4) ---
 # Live "seen recently" answers: how far back to ask eBird (its maximum is 30 days),

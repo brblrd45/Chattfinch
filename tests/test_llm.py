@@ -113,3 +113,20 @@ def test_sdk_auth_type_error_becomes_a_clear_message(fake_client):
                                    'api_key, auth_token, or credentials to be set."')
     with pytest.raises(llm.LLMError, match="ANTHROPIC_API_KEY"):
         llm.generate("s", "u")
+
+
+def test_generate_json_asks_for_the_schema_and_parses_the_reply(fake_client):
+    fake_client.result = response(text('{"verdicts": []}'))
+    schema = {"type": "object", "properties": {"verdicts": {"type": "array"}},
+              "required": ["verdicts"], "additionalProperties": False}
+    assert llm.generate_json("SYSTEM", "USER", schema) == {"verdicts": []}
+    (call,) = fake_client.calls
+    assert call["model"] == config.JUDGE_MODEL
+    assert call["output_config"] == {"effort": config.JUDGE_EFFORT,
+                                     "format": {"type": "json_schema", "schema": schema}}
+
+
+def test_generate_json_reports_a_reply_that_isnt_json(fake_client):
+    fake_client.result = response(text("not json"))
+    with pytest.raises(llm.LLMError, match="wasn't valid JSON"):
+        llm.generate_json("s", "u", {"type": "object"})

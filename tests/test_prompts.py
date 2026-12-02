@@ -56,7 +56,7 @@ def test_source_text_cannot_break_out_of_its_tag():
 def test_user_message_puts_sources_before_the_question():
     message = prompts.build_user_message("  What does it eat?  ", [hit()])
     assert message.startswith("<sources>\n<source ")
-    assert message.endswith("<question>\nWhat does it eat?\n</question>")
+    assert message.endswith("<question>\nWhat does it eat?\n</question>\n\n" + prompts.REMINDER)
     assert message.index("</sources>") < message.index("<question>")
 
 
@@ -87,3 +87,36 @@ def test_system_prompt_says_a_passing_mention_is_not_coverage():
     prompt = prompts.SYSTEM_PROMPT
     assert "passing mention" in prompt and "does not count" in prompt
     assert "answer about the one that has sources" in prompt
+
+
+def test_system_prompt_forbids_filling_gaps_in_an_excerpt():
+    prompt = prompts.SYSTEM_PROMPT
+    assert "Cite a source only for what that source itself says" in prompt
+    assert "begin or end mid-topic" in prompt and "the dangerous cables" in prompt
+
+
+def test_system_prompt_asks_for_new_sentences_with_the_same_meaning():
+    prompt = prompts.SYSTEM_PROMPT
+    assert "a new sentence, with the same meaning" in prompt
+    for example in ("Copied, so wrong:", "Changed, so wrong:", "Right:"):
+        assert example in prompt
+    assert "true synonym" in prompt  # words the meaning depends on are kept or replaced
+    assert "Add nothing" in prompt and "nothing from your own knowledge" in prompt
+    assert "Answer only what was asked, then stop" in prompt
+    assert "with the same meaning" in prompts.REMINDER and "add nothing" in prompts.REMINDER
+
+
+def test_the_canonical_name_comes_first_and_the_users_name_once_in_parentheses():
+    prompt = prompts.SYSTEM_PROMPT
+    assert "even when the question or the source's text uses another" in prompt
+    assert "The Northern Lapwing (peewit) nests" in prompt and "It needs no citation" in prompt
+
+
+def test_a_subspecies_fact_is_not_stated_as_true_of_the_species():
+    prompt = prompts.SYSTEM_PROMPT
+    assert "subspecies (race)" in prompt
+    assert "A fact about one subspecies or population is not a fact about the species" in prompt
+
+
+def test_broad_answers_are_capped_at_about_150_words():
+    assert "about 150 words for a broad one" in prompts.SYSTEM_PROMPT

@@ -3,6 +3,7 @@
     .venv/bin/python scripts/answer_eval.py                 # all 46 questions
     .venv/bin/python scripts/answer_eval.py --name baseline
     .venv/bin/python scripts/answer_eval.py --ids q03 q13   # a few, e.g. after a fix
+    .venv/bin/python scripts/answer_eval.py --name no-rerank --no-rerank   # without the reranker
 
 Writes data/eval_runs/<name>/ with answers.jsonl, sheet.md (read this while grading)
 and grades.csv (fill in the blank scores; see eval/RUBRIC.md), then prints the
@@ -17,7 +18,7 @@ import argparse
 import sys
 from datetime import datetime
 
-from chattfinch import evaluation, grading, rag
+from chattfinch import config, evaluation, grading, rag
 
 
 def main() -> int:
@@ -25,7 +26,12 @@ def main() -> int:
     parser.add_argument("--name", default=datetime.now().strftime("%Y-%m-%d-%H%M"),
                         help="run folder name under data/eval_runs/ (default: date and time)")
     parser.add_argument("--ids", nargs="+", help="only these question ids")
+    parser.add_argument("--rerank", action=argparse.BooleanOptionalAction, default=None,
+                        help="turn the cross-encoder reranker on or off for this run "
+                             f"(default: config.RERANK, now {config.RERANK})")
     args = parser.parse_args()
+    if args.rerank is not None:
+        config.RERANK = args.rerank
 
     questions = evaluation.load_questions()
     if args.ids:
@@ -51,6 +57,9 @@ def main() -> int:
         print(f"[{number:2}/{len(questions)}] {mark} {question.id} {record.observed}")
 
     grading.write_run(records, run_dir)
+    (run_dir / "settings.txt").write_text(
+        f"RERANK = True ({config.RERANK_MODEL}, {config.RERANK_CANDIDATES} candidates)\n"
+        if config.RERANK else "RERANK = False\n")
     summary = grading.summarize_grades(grading.load_grades(run_dir / "grades.csv"))
     print(f"\nWrote {run_dir}")
     for name, (passed, applicable) in summary.checks.items():

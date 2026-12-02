@@ -137,3 +137,32 @@ def test_summary_counts_checks_and_scores_only_fully_graded_answers():
 def test_summary_of_an_ungraded_run():
     s = grading.summarize_grades([row("a")])
     assert s.graded == 0 and s.ungraded == 1 and s.means["faithful"] == 0.0
+
+
+def test_an_answer_with_no_citations_fails_has_citation():
+    record = grading.make_record(SAKER, answered("Rodents and birds."))
+    assert record.has_citation is False and record.citations_valid  # nothing invented, nothing cited
+    assert grading.make_record(SAKER, answered()).has_citation is True
+
+
+def test_has_citation_only_applies_to_answered_descriptive_questions():
+    assert grading.make_record(PENGUINS, declined("bird_not_found")).has_citation is None
+    assert grading.make_record(SAKER, declined("detail_missing")).has_citation is None
+    no_assessment = grading.make_record(SWAN_GOOSE, answered("IUCN has no assessment.", [],
+                                                              route="status"))
+    assert no_assessment.has_citation is None
+
+
+def test_a_run_graded_before_a_check_existed_gets_it_from_its_answers(tmp_path):
+    grading.write_run([grading.make_record(SAKER, answered("Rodents and birds.")),
+                       grading.make_record(PENGUINS, declined("bird_not_found"))], tmp_path)
+    path = tmp_path / "grades.csv"
+    rows = list(csv.DictReader(path.open()))
+    old_columns = [c for c in grading.COLUMNS if c != "has_citation"]
+    with path.open("w", newline="") as f:  # as an older run wrote it
+        writer = csv.DictWriter(f, fieldnames=old_columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    loaded = grading.load_grades(path)
+    assert [(r["id"], r["has_citation"]) for r in loaded] == [("q03", "NO"), ("q16", "")]
+    assert grading.summarize_grades(loaded).checks["has_citation"] == (0, 1)

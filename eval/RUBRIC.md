@@ -18,6 +18,7 @@ A run has two kinds of check:
 | `behavior_ok` | The bot did what the question calls for: **answered** an in-scope question, **declined** an out-of-scope one, or **asked** which bird is meant when a status or live question names none. For a decline, the reason must match too (`bird_not_found` vs `not_about_birds`). |
 | `route_ok` | The question took its expected path: descriptive (retrieval and the model), status (IUCN snapshot) or live (eBird). |
 | `citations_valid` | Every `[n]` in the answer matches a source the bot was given. An invented citation fails. |
+| `has_citation` | An answered descriptive question cites at least one source. `citations_valid` alone passes an answer that cites nothing, since nothing is invented. Runs graded before this check existed get it computed from their `answers.jsonl`. |
 | `right_bird` | At least one cited source is about the expected species. Applies to answered in-scope questions only. |
 
 A question whose `behavior_ok` fails has no human scores: the bot did the wrong thing,
@@ -46,13 +47,18 @@ Read the question, the reference answer, the bot's answer and the cited passages
 Judge against the **passages**, not against the reference or your own knowledge: a
 true fact the passages don't contain still scores 0 or 1.
 
-### Complete: does it answer the question, as the reference does?
+### Complete: does it answer the question, and only the question?
 
-- **2:** It answers what was asked and covers the reference's **main points**. It
-  needn't list every detail: the references for broad questions (threats, feeding
-  methods) are longer than a good short answer.
-- **1:** Partly: some main points are missing, or it answers a nearby question. Also
-  use 1 when it rightly says the sources lack a detail the reference also lacks.
+This score covers relevance too: an answer padded with material the question didn't
+ask for is as much a miss as one with a gap.
+
+- **2:** It answers what was asked, covers the reference's **main points**, and stays
+  on topic. It needn't list every detail: the references for broad questions
+  (threats, feeding methods) are longer than a good short answer.
+- **1:** Partly: some main points are missing, it answers a nearby question, or it
+  pads the answer with off-topic material (the crane's call in an answer about its
+  appearance, hunting behavior in an answer about diet). Also use 1 when it rightly
+  says the sources lack a detail the reference also lacks.
 - **0:** It misses the point, is about the wrong bird, or omits what the reference says
   is essential. For example, q28 must say the sources disagree about the Peregrine's
   speed, and every alternate-name question must make clear which bird it is.
